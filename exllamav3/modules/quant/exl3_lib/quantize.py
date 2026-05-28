@@ -599,7 +599,31 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
         if q_fallback:
             L = None
         else:
-            L, H = block_ldl(H, 16, verbose)
+            try:
+                L, H = block_ldl(H, 16, verbose)
+            except torch._C._LinAlgError as e1:
+                # Sanitize: replace any nan/inf in H, then escalating ridge
+                bad_count = (~torch.isfinite(H)).sum().item()
+                print(f" !! Cholesky failed (H not PD); H has {bad_count} non-finite entries; sanitizing")
+                H = torch.nan_to_num(H, nan=0.0, posinf=0.0, neginf=0.0)
+                diag_mean = H.diag().abs().mean().item()
+                if not (diag_mean > 0):
+                    diag_mean = 1.0
+                n_d = H.shape[0]
+                succeeded = False
+                for eps_mult in (1e-4, 1e-2, 1.0):
+                    eps = diag_mean * eps_mult
+                    H_reg = H + eps * torch.eye(n_d, device=H.device, dtype=H.dtype)
+                    try:
+                        print(f" !! retrying with ridge eps={eps:.3e} (×{eps_mult})")
+                        L, H = block_ldl(H_reg, 16, verbose)
+                        succeeded = True
+                        break
+                    except torch._C._LinAlgError:
+                        continue
+                if not succeeded:
+                    print(" !! All ridge attempts failed; using identity-only H")
+                    L, H = block_ldl(torch.eye(n_d, device=H.device, dtype=H.dtype), 16, verbose)
             dr = torch.arange(k)
             L[dr, dr] = 0
 
