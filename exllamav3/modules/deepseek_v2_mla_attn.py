@@ -59,6 +59,7 @@ class DeepseekV2MLAAttention(Module):
         self.out_dtype = out_dtype
         self.sm_scale = self.qk_head_dim ** -0.5
         qmap_input = qmap + ".input" if qmap else None
+        qmap_qb = qmap + ".qb" if qmap else None       # q_b_proj's input is q_a_proj output (q_lora_rank), distinct from residual stream
         qmap_kva = qmap + ".kva" if qmap else None
         qmap_o = qmap + ".o" if qmap else None
 
@@ -94,7 +95,7 @@ class DeepseekV2MLAAttention(Module):
                 f"{key}.q_b_proj",
                 self.q_lora_rank,
                 num_q_heads * self.qk_head_dim,
-                qmap = qmap_input,
+                qmap = qmap_qb,
                 qbits_mod_key = "q",
             )
             self.q_proj = self.q_b_proj
@@ -165,6 +166,24 @@ class DeepseekV2MLAAttention(Module):
         v = self.kv_b_proj.optimizer_targets()
         o = self.o_proj.optimizer_targets()
         return [[q, k + v, o]]
+
+
+    @override
+    def allocate_q(self, quant_args: dict, surplus_bits: int):
+        # MLA registers q_a_proj (when q_lora_rank is set) as a separate submodule
+        # that the parent transformer.allocate_q path doesn't strategy-allocate.
+        # Per-linear allocation gives every registered linear a strategy entry.
+        # With q_b_proj on its own qmap (qmap_qb), each linear's H is correctly
+        # sized to its own in_features, so the trellis su/sv shapes align.
+        strategy = {}
+        if self.q_lora_rank is not None:
+            linears = [self.q_a_proj, self.q_b_proj, self.kv_a_proj_with_mqa, self.kv_b_proj, self.o_proj]
+        else:
+            linears = [self.q_proj, self.kv_a_proj_with_mqa, self.kv_b_proj, self.o_proj]
+        for linear in linears:
+            s, surplus_bits = linear.allocate_q(quant_args, surplus_bits)
+            strategy.update(s)
+        return strategy, surplus_bits
 
 
     def _build_absorption_matrices(self):
